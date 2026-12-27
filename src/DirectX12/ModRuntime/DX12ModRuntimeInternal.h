@@ -4123,6 +4123,8 @@ inline bool DX12ModTextureOverrideMatchesPreSkinIdentity(
 }
 
 
+void DX12PerfDiagSetIndepCacheBlockDetail(std::wstring_view detail);
+
 inline std::unordered_map<UINT64, DX12PreSkinOutputResizeEntry>
 	gPreSkinOutputResizeMap;
 
