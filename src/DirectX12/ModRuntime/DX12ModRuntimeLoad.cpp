@@ -24,6 +24,7 @@
 #include "Core/DX12RecordingVariants.h"
 #include "Presentation/DX12DeviceWindowHooks.h"
 #include "ShaderDirectory.h"
+#include "../../common/FxcShaderCompiler.h"
 
 namespace {
 // A branch-free draw list can be reduced once, including aborts returned by its
@@ -4613,8 +4614,7 @@ bool DX12ModRuntimeLoad(
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
 			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections, &resources,
-			&stagedProxies, &texturePools, &resourceFilters, recordAlias, &frameLimits,
-			DX12CommandListRuntime::GetGlobalCallNumbers());
+			&stagedProxies, &texturePools, &resourceFilters, recordAlias, &frameLimits);
 	} else {
 		Vm::GlobalVariables empty;
 		parseDeclaredSections(empty);
@@ -5474,6 +5474,7 @@ bool DX12ModRuntimeLoad(
 	gLoaded = true;
 	DX12ClearPendingUavWrites();
 	++gReloadGeneration;
+	++gShaderFixGeneration;
 	const bool hasCallerOutputAction = std::any_of(iniLoad.document.Sections().begin(), iniLoad.document.Sections().end(),
 		[](const Bunny::IniSection &section) {
 			if (section.sourcePath == L"<builtin>")
@@ -7172,6 +7173,12 @@ struct DX12ReloadShaderFixCandidate
 	std::string overrideModel;
 };
 
+struct DX12ReloadFixCompilerLog {
+	template<class... Args> static void Debug(const char *format, Args... args) { DX12_LOG_TEXT(format, args...); }
+	template<class... Args> static void Info(const char *format, Args... args) { DX12_LOG_TEXT(format, args...); }
+	template<class... Args> static void Warning(const char *format, Args... args) { DX12_LOG_TEXT(format, args...); }
+};
+
 bool DX12ModReloadShaderFixesOnly(bool quietStatus)
 {
 	if (!quietStatus)
@@ -7199,10 +7206,9 @@ bool DX12ModReloadShaderFixesOnly(bool quietStatus)
 		stage.clear();
 	gShaderFixIndex.scanError.clear();
 	gShaderFixIndex.Scan();
-	++gReloadGeneration;
-	InterlockedExchange64(
-		reinterpret_cast<volatile LONG64 *>(&gShaderOverrideNegativeCacheGeneration),
-		static_cast<LONG64>(gReloadGeneration));
+	++gShaderFixGeneration;
+	InterlockedIncrement64(
+		reinterpret_cast<volatile LONG64 *>(&gShaderOverrideNegativeCacheGeneration));
 	for (auto &item : gPsoRecords) {
 		gShaderFixIndex.PrepareReload(item.second.previousReplacement, item.second.replacement, true);
 		item.second.replacementNoopGeneration = 0;
@@ -7212,7 +7218,7 @@ bool DX12ModReloadShaderFixesOnly(bool quietStatus)
 	gHasShaderFixCandidates.store(hasRegexFixes || hasAnyShaderFix, std::memory_order_release);
 	if (hasAnyShaderFix)
 		DX12HotPathState::augmentedRootActive.store(true, std::memory_order_release);
-	gen = gReloadGeneration;
+	gen = gShaderFixGeneration;
 	scanErr = gShaderFixIndex.scanError;
 	conflicts = gShaderFixIndex.conflictWarnings;
 	fixOpts.cacheShaders = gShaderFixIndex.cacheShaders;
@@ -7288,10 +7294,10 @@ bool DX12ModReloadShaderFixesOnly(bool quietStatus)
 						const std::string targetModel = !cand.overrideModel.empty() ?
 							cand.overrideModel : (cand.stageA + "_5_0");
 						Microsoft::WRL::ComPtr<ID3DBlob> blob, errBlob;
-						const HRESULT hr = D3DCompile(
-							src.data(), src.size(), nullptr, nullptr, nullptr,
+						const HRESULT hr = migoto::CompileShaderWithUnicodePath<DX12ReloadFixCompilerLog>(
+							src.data(), src.size(), hlslPath.c_str(), nullptr,
 							"main", targetModel.c_str(), D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-							&blob, &errBlob);
+							&blob, &errBlob, fixOpts.includeMode);
 						if (FAILED(hr) || !blob) {
 							++compileErrors;
 							std::wstring msg = L"ShaderFix compile error in " +
@@ -7325,6 +7331,9 @@ bool DX12ModReloadShaderFixesOnly(bool quietStatus)
 			wchar_t errBuf[128];
 			swprintf_s(errBuf, L"Reloaded ShaderFixes with %zu compile error(s)", compileErrors);
 			DX12OverlayStatusState::SetError(errBuf);
+#ifndef PROJECTBUNNY_DX12_AUDIT
+			Beep(200, 150);
+#endif
 		} else {
 			DX12OverlayStatusState::SetTemporary(L"Reloaded ShaderFixes", 2000);
 		}

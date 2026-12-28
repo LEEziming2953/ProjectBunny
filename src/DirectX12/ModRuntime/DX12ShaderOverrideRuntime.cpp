@@ -1155,6 +1155,7 @@ bool ReplacementHasAnyEffect(const DX12ModIaReplacement &replacement)
 		!replacement.draws.empty() ||
 		!replacement.dispatches.empty() ||
 		!replacement.drawSrvPatches.empty() ||
+		!replacement.customElementRecords.empty() ||
 		replacement.HasPostDrawCommands() ||
 		!replacement.queuedPostTextureOverrides.empty();
 }
@@ -1173,6 +1174,7 @@ bool ReplacementIsStaticTemplateCandidate(
 	    !replacement.uavIaBarriers.empty() ||
 	    !pendingResourceViews.empty() ||
 	    !replacement.drawSrvPatches.empty() ||
+	    !replacement.customElementRecords.empty() ||
 	    replacement.HasPostDrawCommands() ||
 	    !replacement.queuedPostTextureOverrides.empty()) {
 		return false;
@@ -3132,8 +3134,10 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 							const auto fl = fastTable->flags[gc.dstSlot];
 							if (!(fl & MigotoCommandVmUtils::FastGlobalTable::kLocked) &&
 								!(fl & MigotoCommandVmUtils::FastGlobalTable::kPersistent)) {
+								const float copiedFloat = static_cast<float>(
+									fastTable->values[gc.srcSlot].load(std::memory_order_relaxed));
 								fastTable->values[gc.dstSlot].store(
-									fastTable->values[gc.srcSlot].load(std::memory_order_relaxed),
+									static_cast<double>(copiedFloat),
 									std::memory_order_relaxed);
 							}
 						}
@@ -3159,6 +3163,10 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 					if (!entry.writtenShaderConstants.empty())
 						MigotoCommandVmUtils::SetScopedGlobalsBatch(entry.writtenShaderConstants);
 					if (!entry.writtenGlobalAliases.empty()) {
+						// Do not blindly advance entry.aliasRevision to post-write Revision():
+						// if a write mutates an alias also in readGlobalAliases (or another thread
+						// mutates an alias concurrently), keeping the pre-write revision forces a
+						// single re-validation on the next draw while unchanged writes stay zero-cost.
 						for (const auto &wa : entry.writtenGlobalAliases) {
 							if (wa.target.empty()) {
 								gResourceAliases.RemoveNormalized(wa.normalizedName);
@@ -3167,8 +3175,9 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 								if (wa.hasMatchFormat && snapshot)
 									snapshot->SetMatchFormat(wa.normalizedName, wa.matchFormat);
 							}
+							if (list)
+								DX12ForgetRecordingBufferSnapshot(list, wa.normalizedName, true);
 						}
-						entry.aliasRevision = gResourceAliases.Revision();
 					}
 				};
 				if (!entry.hasEffect) {
@@ -3303,6 +3312,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 				extraMatch.resourceHash = hash;
 				executor.RunTextureOverride(extraMatch, 0, false);
 			}
+			executor.FlushAllSavedCallerSrvSlots();
 		}
 	}
 
@@ -3368,7 +3378,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 			entry.retirementVersion = retirementVersion;
 			entry.vramEvictionVersion = vramEvictionVersion;
 			entry.fastRevision = fastRevision;
-			entry.aliasRevision = gResourceAliases.Revision();
+			entry.aliasRevision = aliasRevision;
 			entry.hasEffect = hasEffect;
 			entry.readGlobals = deps.readGlobals;
 			entry.writtenGlobals = deps.writtenGlobals;
@@ -4168,6 +4178,12 @@ UINT64 DX12ModGetReloadGenerationFast()
 }
 
 
+UINT64 DX12ModGetShaderFixGenerationFast()
+{
+	return gShaderFixGeneration;
+}
+
+
 void DX12ModRecordGraphicsPipelineState(
 	ID3D12Device *device, ID3D12PipelineState *pipelineState,
 	const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc)
@@ -4377,8 +4393,10 @@ public:
 			if (!saved)
 				saved = std::make_shared<Bunny::DynamicShaderDrawMatch>(match);
 			auto &locals = saved->postLocals[i];
-			if (!section.empty())
+			if (!section.empty()) {
 				locals.section.emplace(std::move(section));
+				frame.vm.InvalidateLocalScopeBloom(caller.localScopes.size());
+			}
 			locals.branches = std::move(frame.branchLocals);
 		}
 		bool hasAnyToLocals = false;
@@ -4540,7 +4558,8 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
 	if (!runtime || !runtime->pipelineState || !mDevice)
 		return true;
-	if (spec.hasTopology && runtime->ia.primitiveTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+	if (spec.hasTopology && (runtime->ia.primitiveTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED ||
+		runtime->ia.topologyGeneration != mReloadGeneration))
 		return true;
 	const auto resolved = DX12ResolveCallerGraphicsPipelineFull(runtime->pipelineState, runtime->boundReplacement.get(),
 		{ &spec }, mActiveLayout, nullptr, mReloadGeneration);
@@ -5202,7 +5221,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
 	DX12AcquireShaderFixSnapshotLock(pipelineState);
-	const UINT64 generation = gReloadGeneration;
+	const UINT64 generation = gShaderFixGeneration;
 	const auto found = gPsoRecords.find(pipelineState);
 	if (found == gPsoRecords.end() || found->second.replacementNoopGeneration == generation) {
 		if (explicitStages && found != gPsoRecords.end())
@@ -5267,7 +5286,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	const auto current = gPsoRecords.find(pipelineState);
 	std::shared_ptr<const DX12BinaryPipeline> result;
 	bool published = false;
-	if (current != gPsoRecords.end() && generation == gReloadGeneration) {
+	if (current != gPsoRecords.end() && generation == gShaderFixGeneration) {
 		auto &target = current->second;
 		if (target.previousReplacement == previous && !target.replacement && target.replacementNoopGeneration != generation &&
 			resolution == DX12ShaderFixResolution::Ready) {

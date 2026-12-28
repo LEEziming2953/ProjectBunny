@@ -216,7 +216,8 @@ New-Item -ItemType Directory -Path $stage | Out-Null
 # build deploys it. Missing them is a hard error, not a degraded release.
 $shipFiles = @(
     @{ Src = "$outDir\d3d11.dll"; Dst = 'd3d11.dll' },
-    @{ Src = "$outDir\d3dcompiler_47.dll"; Dst = 'd3dcompiler_47.dll' },
+    @{ Src = "$root\Dependencies\d3dcompiler_47.dll"; Dst = 'd3dcompiler_47.dll';
+       Hint = "Microsoft redistributable D3DCompiler_47 runtime required by d3d11.dll/d3d12.dll. Restore Dependencies\d3dcompiler_47.dll (do not ship the legacy D3DCompiler_46 hook wrapper)." },
     @{ Src = "$outDir\d3d12.dll"; Dst = 'd3d12.dll' },
     @{ Src = "$dxcDir\dxcompiler.dll"; Dst = 'dxcompiler.dll';
        Hint = "Runtime HLSL compiler for [CustomShaderX] elements. Restore the official drop: third_party\dxc\dxcompiler.dll + dxil.dll." },
@@ -262,6 +263,9 @@ foreach ($file in Get-ChildItem $stage -File | Sort-Object Name) {
         if ($bytes.Length -lt 64 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5a4d) { throw "Invalid PE: $($file.Name)" }
         $pe = [BitConverter]::ToInt32($bytes, 60)
         if ($pe -lt 0 -or $pe + 6 -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { throw "Not AMD64 PE: $($file.Name)" }
+        if ($file.Name -ieq 'd3dcompiler_47.dll' -and $bytes.Length -lt 1048576) {
+            throw "Refusing to ship stub D3DCompiler_46 wrapper as d3dcompiler_47.dll ($($bytes.Length) bytes); use Microsoft redistributable Dependencies\d3dcompiler_47.dll."
+        }
     }
     $hashes[$file.Name] = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 }
@@ -281,6 +285,133 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.51' {
+        $releaseBody = @'
+## DX12 战斗/切人卡顿优化、裸 `null` 表达式修复与 `IndependentDrawCache` 全面解锁（PR #34）
+
+审核、修复并合并 PR #34（Waves 1–5.6），面向高复杂度 V4 / RabbitFX Mod 显著扩展 DX12 `IndependentDrawCache` 覆盖范围、消除战斗与多角色切换期 CPU/显存抖动，并修复裸 `null` 表达式解析缺陷：
+
+### 1. 表达式解析与重型 V4 / RabbitFX 绘制缓存解锁（PR #34）
+- **修复共享表达式解析器裸 `null` 识别（`MigotoCommandVmUtils.hpp`）**：在 `ExpressionParser::ParsePrimaryValue` 中将运行时裸 `null`（`!dynSlot && lowerBare == "null"`）路由至 `ParseTextureFilter`，修复含 `oD !== null` / `ps-tN === null` 的变量赋值在加载期被静默丢弃的问题，同时保持非运行时校验拒绝语义与 DX11 C++17 兼容。
+- **8 路 `IndependentDrawCache` 与扩展依赖覆盖（`DX12ShaderOverrideRuntime.cpp` / `DX12CommandListExecutor.h/.cpp` / `DX12ResourceAliasStore.h`）**：
+  - TLS 绘制缓存扩容至 2048 键 × 8 路变体桶（`kMaxVariants = 8`），新增逐条目全局别名读写追踪（`ScopedObserver`）与 `matchFormat` 回放，消除 `Resource_V4_CurIb = ref ...` 导致的整表清空。
+  - 补齐 `IniParams`（`x0..w511`）、纯空值检查（`o0..o7`/`oD`/`[pvhdg]s-tN === null`，在缓存键引入 `omBoundMask`）、`$var = time` 心跳回放、`time <cmp> $global` / `$A <cmp> $B` 比较守卫、`$A = $B` 复制回放与自动降级（`DemoteGlobalCopiesReadingSlot`）、静态多 IB `hasPerDrawIaOverride`（补全 `DX12ModIaReplacement` 拷贝/移动语义）以及绘制内死分支跳过。
+  - 新增绘制内临时调用者 SRV 保存/恢复通道（`DrawLocalSavedCallerSrv`），对 `Resource = ref ps-tN` → 同槽 `ps-tN = ref Resource` → `Resource = null` 模式实现零热路径阻塞并自动在跨槽/属性/自定义着色器/未闭合路径回退物化；将 `readResourceProps` 上限由 16 提升至 256（时间/全局比较由 16 提升至 64），不可变 `.dds` 属性省略改为按资源名检查别名；移除 `vramEvictionVersion` 触发的整表清空（改为基于 `weak_ptr` 逐变体淘汰），并为持续不可缓存绘制增加 4 次阻塞后 64 次退避。
+  - 为 `DIRECT_DRAW_DIAG` 新增限频 `last_block_detail` 诊断字段。
+- **VM 热路径、堆分配与显存上传调度优化（`MigotoCommandVmUtils.hpp` / `DX12DdsTextureLoadUtils.h` / `DX12LoadedResources.cpp` / `DX12CustomCompute.cpp` / `DX12PreSkinRuntime.cpp` / `DX12GraphicsTextureCopy.cpp` / `DX12Presets.cpp`）**：
+  - 引入自同步 64 位 `LocalScopeBloom`、TLS `NamespacedVariableTls`、透明大小写不敏感 `mLocalResourceAliases`、内联 ASCII `ScanIndependentCacheExpr`、`HasAnyBufferSnapshotsFast` 快速守卫与 `ReadNamedView` 冗余查找跳过。
+  - DDS 上传通道槽位由 4 扩至 32（移除整块 WC 内存清零与逐文件刷盘日志）；DXGI 显存预算查询节流至 5 秒一次；常态空闲驱逐调整为 5 分钟、动态软上限为 `clamp(35% 预算, 2.5 GiB, 5.5 GiB)`（中度压力 1200 帧且满 20 秒、86% 紧急压力 300 帧），PreSkin 与 CopyPool 保留延长至 10,800 帧；`PrepareDeferredPresetDraw` 补齐 `SetShaderConstant` 执行。
+
+### 2. 审核修复与加固
+- **缓存表达式扫描与比较语义修复（`DX12CommandListExecutor.h` / `DX12ShaderOverrideRuntime.cpp`）**：
+  - 将 `o0..o7`/`oD`/`[pvhdg]s-tN` 的纯空值缓存判定严格限定为 `===`/`!==`（拒绝依赖 `filter_index` 的 `==`/`!=`），并补齐前后运算符优先级边界（移除不安全的 `!` 前边界，防止 `!a == b` 或 `ps-t0 === null + 1` 误缓存）；`EvalTimeCompare` 对齐 `ExpressionParser` 的 `float` 精度与 `StrictEq`/`StrictNe` 位等语义；`writtenGlobalCopies` 回放对齐 `float` 截断并重置 `ApplyDynamicBlendFactorRenderState` 后的空值允许标记。
+- **全局别名追踪与缓存一致性修复（`DX12ResourceAliasStore.h` / `DX12ShaderOverrideRuntime.cpp`）**：
+  - 修复 `entry.aliasRevision` 在缓存写入和回放阶段用写后修订号覆盖导致的自读后写（如 `ib = ResourceCurIb; ResourceCurIb = ref ResourceIb2`）及跨线程并发别名修改静默漏检问题。
+  - 缓存命中回放全局别名写入时调用 `DX12ForgetRecordingBufferSnapshot`，防止旧计算/录制缓冲快照遮蔽新别名。
+  - 修复 `DX12ResourceAliasStore::Resolve` 在 `ScopedObserver` 激活且经过本绘制自写别名时遗漏下游外部跳（如 `ResourceA = ref ResourceB` 后读取 `ResourceA -> ResourceB -> Leaf`）及循环别名溢出标记。
+- **绘制内 SRV 暂存与自定义着色器元素修复（`DX12CommandListExecutor.h/.cpp` / `DX12ShaderOverrideRuntime.cpp` / `DX12Presets.cpp`）**：
+  - 在 `~DX12CommandListExecutor()`、伴随覆盖循环之后及所有非简单资源读写入口补齐 `mSavedCallerSrvSlots` 物化/刷出；将 `DrawLocalSavedCallerSrv` 捕获限定为空占位资源（避免跳过静态 DDS/缓冲的 `= null` 清理），并修正 `ALL` 可见性表跨阶段补丁过滤。
+  - 修复 `RunRegisteredCustomShaderElement` 中 `pre`/`post` 拆成两个 `CommandVmRunScope` 导致 `local $saved = x0; ...; post x0 = $saved` 丢失局部变量的回归，并接入 `BlockIndependentCache()`、`MarkChanged()` 及 `ReplacementHasAnyEffect`/`ReplacementIsStaticTemplateCandidate` 对 `customElementRecords` 的判定。
+  - 修复 `PrepareDeferredPresetDraw` 在 `post` 阶段执行 `post x0 = 0` 之后才抓取 `record.iniParams` 的时机问题。
+- **显存驱逐与 `LocalScopeBloom` 加固（`DX12LoadedResources.cpp` / `MigotoCommandVmUtils.hpp` / `DX12CpuCommandLists.h`）**：
+  - 实际驱逐文件纹理后重置 `gLastVramQueryTickMs`，避免在 5 秒节流窗内基于陈旧压力读数反复过度驱逐；低帧率挂钟驱逐时同步退役指向已驱逐文件的 `<captured>` 别名。
+  - 补齐 `NamespacedVariableTls` 空命名空间保护、`LocalNameBloomMask` 非 ASCII 折叠与 `PhasedBranchLocals`/`CpuListCallScope`/`SavePostLocals` 的 bloom 失效同步。
+- **文档与测试**：同步更新 `usage/dx12/resources.md` 显存 LRU 策略说明；新增 `dx12_pr34_indep_cache_parser_and_audit_fixes` 端到端 WARP + D3D12 Debug Layer 回归测试。
+
+## 验证
+
+- DX11 Release x64（C++17）与 DX12 Release x64（C++20）全量构建及全套 CTest（`-j 1`）**168/168 全部通过**（DX11 **20/20** + DX12 **148/148**，含新增 `dx12_pr34_indep_cache_parser_and_audit_fixes`、`dx12_pr33_cbv_snapshot_and_preskin_suppress`、`dx12_d3d11on12_interop` 连续 5/5 稳定通过、`dx12_runtime_audit` 及 `dx12_analysis_options_capture`，WARP + D3D12 Debug Layer 0 报错）。
+- VitePress 2 文档构建通过（`scripts/build-docs.ps1`）。
+- 目标游戏与真实硬件显卡下的实机帧率收益、多角色战斗切换与重型 V4/RabbitFX Mod 兼容性尚待目标环境实测验证。
+'@
+    }
+    'v1.3.50' {
+        $releaseBody = @'
+## DX11 `d3d11.dll` F10 配置重载失效与 Mod 自定义着色器加载失败修复
+
+修复 `v1.3.47`–`v1.3.49` 中用户反馈的 `d3d11.dll` 按 F10 无法重载配置，以及部分 Mod（如携带第三方分支 24 字节头 `.bin` 缓存的自定义计算着色器）无法正确加载 Shader 的问题，并同步加固 DX12 侧等价路径：
+
+### 1. 修复 `d3d11.dll` F10 无法重载 Mod（及多交换链/持久化阻塞）
+- **修复多交换链空闲主控永久饿死全局帧动作（`HackerDXGI.cpp` / `HookedDXGI.cpp` / DX12 `DXGIHookRuntime.h`）**：
+  - `SSMTFrameActionTarget` 将永久单向标记 `has_presented` 改为基于 `GetTickCount64()` 的活跃提交时间窗（500 ms）；当早期启动/过场/探测/旧窗口交换链停止 `Present()` 但尚未销毁时，当前活跃渲染交换链会自动接管全局 `RunFrameActions` 与热键分发，不再永久吞掉 F10 等热键与 `[Present]` 命令，同时保留双活跃交换链防重复执行与代理交换链驱动非提交渲染设备的语义。
+  - 修复 `HookedDXGI.cpp` 在 `IDXGIDevice` 与 `hook = recommended/all` 下误将已跟踪设备记为 `device_was_wrapped = false` 的问题。
+- **修复 `SSMTPersistentSettings::Save` 严格拒绝导致的 F10 静默中止（`SSMTPersistentSettings.cpp` / `IniHandler.cpp`）**：
+  - 兼容升级历史非 UTF-8（如中文 Windows GBK/CP936、UTF-16LE/BE）`d3dx_user.ini`（先原样备份原始字节至 `.ssmt-backup-*`，再无损转码合并为 UTF-8），不再因 `ERROR_NO_UNICODE_TRANSLATION (1113)` 阻断 F10。
+  - 允许路径命名空间含 `=`、非 ASCII 大小写折叠重复键、硬链接（`nNumberOfLinks > 1`）以及 OneDrive / CompactOS（WOF）/ Dedup 等良性重解析点（仍拒绝目录、符号链接与挂载点）。
+  - 在 `ReplaceFileW` 前关闭自身只读句柄，在不支持 `ReplaceFileW` 的文件系统（FAT32/exFAT/网络卷）回退至 `MoveFileExW` 原子替换并清理失败临时文件。
+  - 当持久化保存确实因外部锁等原因失败时，通过 `LogOverlay` 显示可见提示，不再静默清空提示后无响应。
+
+### 2. 修复 `d3d11.dll` 自定义着色器加载失败与发布包 `d3dcompiler_47.dll` 打包错误
+- **校验 `.bin` 着色器缓存 DXBC 容器合法性（`DxbcContainerValidation.h` / DX11 `CommandList.cpp` / DX12 `DX12CustomShaderCompile.h`）**：
+  - 校验磁盘 `.bin` 缓存必须为完整合法的原始 DXBC 容器（`size >= 32`、`'DXBC'` 魔数、声明总长与全部 chunk 偏移/边界一致）。遇到时间戳与 `.hlsl` 相同但带有第三方分支自定义头（如 24 字节头 + `DXBC`）或截断损坏的 `.bin` 缓存时自动丢弃并从 `.hlsl` 重新编译。
+  - `CustomShader::substantiate` 在 `Create*Shader` 失败时记录带 `HRESULT` 的警告日志，避免静默失败。
+- **修复发布包错误打入 `D3DCompiler_46` 调试桩包装器（`scripts/publish_release.ps1` / `scripts/build-cmake.ps1`）**：
+  - 此前发布包将 218 KB 的 `D3DCompiler_46` 包装器（缺 `D3DCompiler_46_org.dll` 时所有 `D3DCompile`/`D3DCreateBlob` 均返回 `0x8007007E`）以 `d3dcompiler_47.dll` 打包发布；现改为打包仓库内微软官方签名重分发版 `Dependencies/d3dcompiler_47.dll`（4.9 MB），并在打包脚本增加大小防回退校验。
+
+## 验证
+- Release x64 全量 CTest **167/167 通过**（DX11 20/20 + DX12 147/147，含新增多交换链空闲接管 F10 重载、非 UTF-8/UTF-16/`=` 键/硬链接持久化，以及中文空格路径下 24 字节异源头 `.bin` 自动丢弃并重编译创建 WARP `ID3D11ComputeShader` 回归测试）。
+- 使用新构建 `d3d11.dll` + 微软重分发版 `d3dcompiler_47.dll` 在 WARP 上实测加载用户反馈 Mod 的 `Kafka.ini` 与 `Shader\LegMatch133/172.{hlsl,cs_5_0.8000.bin}` 副本：确认自动丢弃两份异源头 `.bin` 缓存并零报错完成编译。
+- 注：目标实机游戏内交互体验待用户更新此版本后实测确认。
+'@
+    }
+    'v1.3.49' {
+        $releaseBody = @'
+## DX12 跨绘制/同命令列表 CBV 快照查找与 PreSkin 跳过派发重定向抑制（PR #33）
+
+审核、加固并合并 PR #33，修复 DX12 图形阶段 CBV 持久快照跨绘制查找与共享 PreSkin 部件切换皮肤后的陈旧重定向残留问题：
+
+- **跨绘制与同命令列表图形 CBV 快照解析（PR #33）**：
+  - 新增 `DX12TryGetInputBufferSnapshot`，允许 `vs-cb*`/`ps-cb*` 等图形阶段 CBV 覆盖解析同一命令列表内尚未提交的早期绘制/计算 `copy` 快照（`entry.dirtyOnList == currentListId`），以及已提交的跨绘制/跨命令列表持久复制快照，无需依赖活动计算会话。
+- **PreSkin 跳过派发时即时抑制陈旧扩容重定向（PR #33）**：
+  - 当已匹配的原生 PreSkin 命令列表因皮肤门控等条件返回 `false` 而改由原版计算着色器回写 `originalResource` 时，通过 `DX12PreSkinOutputResizeCacheEntry::redirectSuppressed` 与 `SuppressPreSkinOutputResizeForOriginalResource` 立即抑制缓存重定向、重建已发布 VA 区间并清除活动全局/单命令列表/基线映射，让 IA 顶点缓冲即时回退至原版缓冲；当后续再次执行 Mod PreSkin 派发时透明重新激活缓存条目。
+
+## 审核修复与加固
+
+- **CBV 持久快照生命周期与语义修复**：
+  - 在 `DX12ModForgetPendingPreSkinSubmissionsForCommandList` 接入 `DX12ForgetPendingPersistentCopySnapshotsForCommandList`，在命令列表未提交即被 `Reset` 或销毁时自动清除 `pendingByList` 及其未提交快照，防止后续复用同一命令列表地址时误读未执行的 GPU 缓冲。
+  - 修复 `DX12TryGetInputBufferSnapshot` 与图形 CBV 绑定路径的 `null` 快照墓碑遮蔽（`bool *nullMasked`），避免失败拷贝后误回退复活静态加载资源，并补齐 `gResourceAliases` 别名解析及“同 CL 脏拷贝 > 当帧 `frameBuffers.named` > 跨绘制已提交快照”的精确新鲜度优先级。
+  - 修复 `RecordBufferSnapshot` 中 `persistentCopyBuffers` 池复用遗漏 `|| pooledHit` 前导状态转换屏障（`NON_PIXEL_SHADER_RESOURCE -> COPY_DEST`）导致的跨命令列表/跨帧 D3D12 屏障失配。
+- **PreSkin 重定向抑制加固**：
+  - 为 `AcquirePreSkinOutputResizeCacheEntry` 增加 `allowReactivateSuppressed` 门控并由 `PreloadPreSkinOutputResizeCache` 传入 `false`，防止加载后前 120 帧内每次 `Present` 预热重新激活并重注册已被皮肤门控抑制的条目。
+  - 补齐 `AcquirePreSkinOutputResizeCacheEntry` 双锁竞争重入分支漏掉的 `BumpPreSkinOutputResizeGeneration()` 与 `originalViewBytes` 更新；为 `ExecuteNativePreSkinCommandList` 全部回退原版派发的早退路径接入 `SuppressPreSkinOutputResizeForOriginalResource`；引入 `gHasPreSkinOutputResizeBaseline` 原子标记并在仅缓存抑制时同样递增 `gPreSkinOutputResizeClearGeneration`，避免 `tlsRegMemo` 缓存陈旧。
+- **回归测试**：新增 `dx12_pr33_cbv_snapshot_and_preskin_suppress` 端到端 WARP + D3D12 Debug Layer 回归，覆盖同 CL 未提交/别名/跨 CL 已提交 CBV 快照、池复用屏障、CL Reset 丢弃、null 墓碑遮蔽、以及 PreSkin 同帧/跨 Present 抑制、Preload 防误激活与重新激活。
+
+## 验证
+
+- DX11 Release x64（C++17）与 DX12 Release x64（C++20）全量构建与全套 CTest **167/167** 通过（DX11 **20/20** + DX12 **147/147**，含新增 `dx12_pr33_cbv_snapshot_and_preskin_suppress`、`dx12_h7_59_native_primitives_p1_to_p5`、`dx12_custom_compute_commands`、`dx12_game_graphics_shaders`、`dx12_runtime_audit` 及 `dx12_analysis_options_capture`，WARP + D3D12 Debug Layer 0 报错）。
+- 目标游戏与真实硬件显卡下的实机皮肤切换与跨绘制 CBV 管线表现尚待目标环境实测验证。
+'@
+    }
+    'v1.3.48' {
+        $releaseBody = @'
+## DX12 全域深度复审与 10 轮兼容性/正确性闭环（H8-01–H8-10）
+
+在 `v1.3.47` 基础上对 `src/DirectX11` 与 `src/DirectX12` 全部子系统进行了逐模块深度排查，定位并闭环了 10 批隐蔽内存安全、并发生命周期、DXGI/设备、表达式求值、命令列表 VM、着色器/CustomShader/反编译器、资源池/复制/清除/转储、TextureOverride/追踪与 Hunting/F8/MCP 一致性缺陷：
+
+- **并发生命周期、DXGI 与设备对齐（H8-01–H8-03）**：
+  - 修复多线程内存与锁序边界、崩溃转储工作线程生命周期与性能 HUD 统计/列格式化缺陷。
+  - 在 DX12 补齐 `[Hunting] overlay_language`（`auto`/`zh-CN`/`en`）、托管 ReShade D3D12（`GIMI_HOSTED_RESHADE_DLL` / `GIMI_HOSTED_RESHADE_CONFIG`）、`[System] skip_swapchain_wrap`、私有直通互操作 IID 与多交换链动态渲染主交换链选举。
+  - 对齐交换链创建期覆写、`ForceFullScreen`、`waitfordebugger` 等待前先行完成日志/崩溃/钩子初始化、`ResizeBuffers(0, 0)`、`D3D12ProcessGate`/`D3D12Proxy` 与 `IniDocument::GetInt` 边界。
+- **表达式求值、命令列表 VM 与回调时机（H8-04–H8-06）**：
+  - 修复表达式大小写不敏感解析、阶段槽判断、短路求值、`kFrameVarAll`、`[BuiltIn*]`/`[Key*]`/`[Preset*]`/`[Constants]` 的 `@Pool*`/`post $PoolPersist`/`Pool->SourceStride` 及未绑定 `rt_width = -1` / `ps = -0.0f`（保持 `draw_number`/`dispatch_number` 严格限定于游戏命令列表录制上下文）。
+  - 修复命令列表 VM 快路径、编译期 pre/post、静态 `local $x`、子 `[CommandList*]` 局部变量跨越 `[TextureOverride*]` pre→post 传递、`handling = skip/abort` 守卫、重复哈希槽位重映射、非索引绘制绑定 IB 匹配，以及 `[Present]`/`[Clear*]`/`[Key*]`/`[Dispatch*]`/`ExecuteIndirect` 回调对齐、`UpscalingSwitchBb`、`DX12ClearEventInvocation` pre→post 局部变量传递与成环代理警告。
+- **着色器、CustomShader、反编译器与资源管线（H8-07–H8-09）**：
+  - 修复 `IniParams` 探测（`ini_params = -1`、DXBC `SHEX`/`SHDR` 回退、4096 无界上限）、`blend` 合并、FXC SM5 回退、Present 默认混合因子 `{1,1,1,1}`、`scope = inline` 与 `RecordInlineGraphicsElement` 绘制模式、19 项反编译器自动修复标志与 FXC 校验报错注释，以及 `[ShaderRegex*]` 配置告警（同时保留 `PrepareGameShader` 跨 F10 重载的拓扑世代守卫）。
+  - 统一文件纹理池 `FileTexturePool::views` 与通用池 `\x1fPool[slot]`（含区间 `resolve_msaa`）、`copy_desc` 无类型颜色纹理底层、`copy o0/oD/bb/this` 目标覆写、颜色 MSAA 静息态、零拷贝实时 `ResourceDst = ref <buffer slot>`、无类型 RTV/DSV `clear` 与 `clear` 优先级，以及对 GPU 副本/着色器写入/全视图捕获命名纹理的同步 GPU 回读像素 `dump`（保留部分子视图/重解释视图的诊断拒绝与正确可写缓冲 `.dsc` 步长）。
+  - 修复共享 `ExpressionParser::BindingProperties()` 漏放裸资源/槽位键导致 `IaProperties` 与 `$fi = vb1` 失效的问题；对齐 `track_region_hashes` 索引绘制 VB 估算与区域优先规则；修复 `DX12ModAdjustUavDesc` `FirstElement > 0`、创建期精确哈希跳过模糊与溢出回滚、`expand_region_copy = 1` 作用于 `PLACED_FOOTPRINT`、全尺寸 `pSrcBox`/`pDstBox` 误污染、`DX12DHashGpu` 写回与最优 mip 选择、亚 4 KiB 局部缓冲页缓存合并、异步读回 8192 上限与 BC4/BC5/BC6H 条带支持及跨线程分片 `Map`/`Unmap` 追踪。
+- **Hunting、F8 帧分析与 MCP 完善（H8-10）**：
+  - Hunting `marking_mode = pink/zero` 不再跳过计算派发（仅 `skip` 抑制 CS，与 DX11 一致）；`marking_mode = skip` 仍执行 `[ShaderOverride*]`/`[TextureOverride*]` pre/post 命令列表并仅抑制绘制；拆离 `gShaderFixGeneration` 与 `gReloadGeneration`，使 `reload_fixes` 与 `ShaderRegex` 解绑不再意外失效动态命令列表/资源池/按键，并为 `reload_fixes` 补齐 `#include` 与 Unicode 路径支持。
+  - F8 帧分析支持任意空白分隔 `analyse_options` 与 `deferred_ctx_immediate`/`deferred_ctx_accurate`、`hold` 模式结束叠字提示、自动跳过内部 `IniParams`（`t120`）、`dump_on_unmap`/`dump_on_update` 接入 `FrameAnalysisDeduped`/`deduped` 去重链接，并修复单子资源非平面纹理 `Subresource = 0` 的屏障状态追踪。
+  - MCP 补齐 `TEXTURE_DHASH` 静态默认堆纹理回读、`LIVE_ARM` `stage=vs|hs|ds|gs|ps|cs` 阶段消歧与 `indexed_range=1` 校验、真实生产路径 Mod 注入绘制/派发 `source=mod` 捕获、`TRACE_ARM shader=` 下 `TRACE_CHAIN` 完整上游因果溯源，以及 `ClearRenderTargetView`/`ClearDepthStencilView` 真实目标资源指针记录。
+- **文档更新**：同步更新 `docs/DX12-Parity.md` 与 `usage/dx12/`（`hunting.md`、`frame-analysis.md`、`configuration.md`、`mcp.md`、`compatibility.md`）全部 VitePress 2 使用文档。
+
+## 验证
+
+- DX11 Release x64（C++17）与 DX12 Release x64（C++20）全量构建与全套 CTest **166/166** 通过（DX11 **20/20** + DX12 **146/146**，覆盖 `dx12_h8_01`–`dx12_h8_10`、`dx12_runtime_audit` 及 `dx12_analysis_options_capture --debug-layer` 51 项实采，WARP + D3D12 Debug Layer 0 报错）。
+- DX12 Release TIMING x64 构建验证通过；DX11 上游检查无新增提交（基线 `eee4e2af`）；VitePress 2 文档构建通过。
+- 目标游戏与真实硬件显卡、外接 ReShade 及 SSMT4 宿主下的实机兼容性、帧率与复杂多 Mod 组合尚待目标环境实测验证。
+'@
+    }
     'v1.3.47' {
         $releaseBody = @'
 ## DX12 Native 2.0 原语与 2D UI 贴图包支持 + DX11/DX12 SSMT4 全栈集成（PR #31 / #32）

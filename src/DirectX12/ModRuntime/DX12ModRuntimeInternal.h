@@ -385,6 +385,7 @@ inline std::vector<DX12VertexLimitRaiseConfig> gVertexLimitRaiseConfigs;
 // volatile keeps every read a fresh load (aligned 64-bit loads are atomic on
 // x64), so readers never need a LOCK CMPXCHG just to observe the value.
 inline volatile UINT64 gReloadGeneration = 1;
+inline volatile UINT64 gShaderFixGeneration = 1;
 
 inline volatile UINT64 gShaderOverrideNegativeCacheGeneration = 1;
 
@@ -1151,7 +1152,8 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 	ID3D12Resource **vertexResourceOut,
 	ID3D12DescriptorHeap **descriptorHeapOut,
 	D3D12_CPU_DESCRIPTOR_HANDLE *descriptorCpuOut,
-	bool *cacheHitOut, UINT *ringSlotOut);
+	bool *cacheHitOut, UINT *ringSlotOut,
+	bool allowReactivateSuppressed = true);
 
 
 class DX12PreSkinDescriptorRing
@@ -1345,6 +1347,7 @@ bool DX12ModNeedsCommandListSubmissionNotifications();
 
 void DX12MarkLoadedUavWritePending(ID3D12GraphicsCommandList *commandList, ID3D12Resource *uavResource);
 void DX12NotifyLoadedUavWritesSubmitted(UINT numCommandLists, ID3D12CommandList *const *commandLists);
+void DX12ForgetPendingPersistentCopySnapshotsForCommandList(ID3D12GraphicsCommandList *commandList);
 void DX12ClearPendingUavWrites();
 bool DX12HasPendingUavWrites();
 
@@ -4037,6 +4040,7 @@ UINT64 DX12ModGetReloadGeneration();
 
 
 UINT64 DX12ModGetReloadGenerationFast();
+UINT64 DX12ModGetShaderFixGenerationFast();
 
 
 void DX12ModRecordGraphicsPipelineState(
